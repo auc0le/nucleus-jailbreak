@@ -191,6 +191,35 @@ Mind the quoting on the second line — the `;` must reach the device intact, or
 
 Verify: `adb shell dumpsys input_method | grep mCurMethodId` → `com.android.inputmethod.latin/.LatinIME`, and tapping any text field pops the AOSP keyboard. If it ever regresses (we saw a kiosk app's first run knock it loose), re-run the block above.
 
+### 6b. Make the fix survive reboots (the ghost comes back every boot)
+
+Later testing showed the vendor firmware **re-seeds the removed keyboard as `default_input_method` in the first seconds of every boot** (the writer is baked into goldtek's SystemUI/framework and can't be removed without reflashing). The settings values above persist fine, but each boot the ghost overwrites them, Android half-corrects, and the IME is left unbound (`mCurMethodId=null`) until something jolts it. To make the panel self-heal with no PC attached:
+
+1. Install the FOSS **Automation** app (`com.jens.automation2`, F-Droid) — v1.8.8 (versionCode 149) is known-good on this device, and the app declares `WRITE_SECURE_SETTINGS`, which shell may grant on 5.1:
+   ```bash
+   adb install com.jens.automation2_149.apk   # from https://f-droid.org/packages/com.jens.automation2/
+   adb shell pm grant com.jens.automation2 android.permission.WRITE_SECURE_SETTINGS
+   ```
+2. In the app: Control center → Settings → enable **Start at system boot** (without this the rule never fires — the service isn't running yet at boot). Back on the Overview tab, switch the service **ON**. While you're in Settings, also enable **Log to console (logcat)** — it's the only way to see what the rule actually did at boot (`adb logcat -d | grep -i jens`).
+3. Create a rule (name it e.g. `FixKeyboardAtBoot`), trigger **Device starts**, with these actions **in order** (the flip + late retry are both load-bearing):
+   1. Run script or executable: `/system/bin/ime`, parameters `set jp.co.omronsoft.openwnn/.OpenWnnJAJP`
+   2. Set system setting: Secure / String / `default_input_method` = `jp.co.omronsoft.openwnn/.OpenWnnJAJP`
+   3. Set system setting: Secure / String / `default_input_method` = `com.android.inputmethod.latin/.LatinIME`
+   4. Run script or executable: `/system/bin/ime`, parameters `set com.android.inputmethod.latin/.LatinIME`
+   5. Wait before next action: `45000` (ms — lets a boot-launched kiosk app finish starting, which otherwise undoes the fix)
+   6. Run script or executable: `/system/bin/ime`, parameters `set com.android.inputmethod.latin/.LatinIME`
+
+4. Test it **without rebooting first**: long-press the rule → **Run manually**, then check `adb shell dumpsys input_method | grep mCurMethodId` → should read `com.android.inputmethod.latin/.LatinIME` (the manual run includes the 45 s wait, so give it a minute).
+5. Reboot and verify the same way. At boot the rule log should show all six actions and `Rule 'FixKeyboardAtBoot' finished`.
+
+Notes from hard experience:
+- The app **cannot** run the `settings` CLI (that needs a shell-only permission) and it **cannot** execute scripts from `/sdcard` (no exec bit there — the action fails silently). It *can* run system binaries with arguments, which is why every step uses `/system/bin/ime` directly.
+- The app's API-based "Set system setting" writes report `Result: true` but don't wake the input-method service by themselves — the `ime` CLI goes over binder and is honored, thanks to the granted `WRITE_SECURE_SETTINGS`.
+- The value flip (OpenWnn → LatinIME) defeats same-value no-op optimizations: a write that doesn't change the stored value never notifies anyone.
+- The delayed step 6 wins the race against boot-launched apps — a kiosk app's startup window landing after the fix will knock the IME binding loose again, so the retry ~45 s in is what makes it stick.
+
+Verified: cold boot → keyboard works with no PC connected.
+
 ---
 
 ## 7. Black wallpaper (optional)
