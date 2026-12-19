@@ -292,6 +292,78 @@ Then swipe in from the **left edge** → **Settings** and enable:
 
 ---
 
+## 9b. Bonus: control the RGB status LED
+
+The front RGB status LED (the vendor used green/red/purple states) is driven by three GPIOs through the goldtek driver node `cu11501_sensor_gpio_ctrl`. The driver exposes them in sysfs:
+
+```
+/sys/kernel/cu11501_sensor_gpio_ctrl/r_led    # write 1 = on, 0 = off
+/sys/kernel/cu11501_sensor_gpio_ctrl/g_led
+/sys/kernel/cu11501_sensor_gpio_ctrl/b_led
+/sys/kernel/cu11501_sensor_gpio_ctrl/light_det   # ambient light detect, read-only use
+```
+
+Purple = red + blue together. Values clamp to 0/1 (writing `2` reads back as `1`), so there is **no hardware blink** — the vendor blinked it in software, and so can you.
+
+**The SELinux twist:** these files carry a custom label (`sysfs_gt_gpio`), and the adb `shell` domain can't even `stat` them (enforcing denials in dmesg). But the dumped sepolicy contains `allow untrusted_app sysfs_gt_gpio:file { open read write }` — **any installed app may drive the LED; only the adb shell can't.** So route writes through an app:
+
+1. Drop a control script where apps can read it (apps may read `/data/local/tmp` files and exec `/system/bin/sh`):
+   `adb push led.sh /data/local/tmp/led.sh && adb shell chmod 644 /data/local/tmp/led.sh`
+
+   ```sh
+   #!/system/bin/sh
+   # RGB LED control. Usage: led.sh [cmd]; no arg = read cmd from /sdcard/led_cmd.txt
+   base=/sys/kernel/cu11501_sensor_gpio_ctrl
+   out=/sdcard/led_state.txt
+   pidf=/sdcard/led_blink.pid
+   c="$1"
+   [ -z "$c" ] && c=$(cat /sdcard/led_cmd.txt 2>/dev/null)
+   # stop any running blinker
+   if [ -f "$pidf" ]; then kill $(cat "$pidf") 2>/dev/null; rm -f "$pidf"; fi
+   set_rgb() { echo $1 > $base/r_led; echo $2 > $base/g_led; echo $3 > $base/b_led; }
+   case "$c" in
+     green)  set_rgb 0 1 0;;
+     red)    set_rgb 1 0 0;;
+     purple) set_rgb 1 0 1;;
+     blue)   set_rgb 0 0 1;;
+     white)  set_rgb 1 1 1;;
+     off)    set_rgb 0 0 0;;
+     blink-green|blink-red|blink-purple)
+       col=${c#blink-}
+       case "$col" in
+         green)  R=0; G=1; B=0;;
+         red)    R=1; G=0; B=0;;
+         purple) R=1; G=0; B=1;;
+       esac
+       ( while : ; do set_rgb $R $G $B; sleep 1; set_rgb 0 0 0; sleep 1; done ) &
+       echo $! > "$pidf"
+       ;;
+     *) echo "bad cmd: $c" > $out; exit 1;;
+   esac
+   echo "cmd=$c r=$(cat $base/r_led) g=$(cat $base/g_led) b=$(cat $base/b_led) light=$(cat $base/light_det)" > $out
+   ```
+
+   It writes its result (and the current ambient-light reading) to `/sdcard/led_state.txt` so you can verify from adb, and the no-argument form reads the command word from `/sdcard/led_cmd.txt` — handy for a single generic rule driven from the shell.
+2. In the same **Automation** app from §6b, add one rule per command: trigger **Broadcast received** with a custom action like `panel.LED_GREEN`, action **Run script or executable** `/system/bin/sh` with parameter `/data/local/tmp/led.sh green`.
+3. Bulk-create the rules by using Control center → **Export configuration**, editing `Automation_settings.xml` (fields inside `ActionParameter2` are delimited by the literal string `ap2split`), and **Import configuration**. Put the XML files in a *subfolder* of internal storage — the SAF picker can't select the storage root for import. **Force-stop and restart the app (service ON) after any broadcast-trigger change** — the receiver only registers actions at service start.
+
+Then from anywhere with adb:
+
+```bash
+adb shell am broadcast -a panel.LED_GREEN     # also _RED _PURPLE _BLUE _WHITE _OFF
+adb shell am broadcast -a panel.LED_BLINK_RED # also _BLINK_GREEN _BLINK_PURPLE
+```
+
+And from a web page displayed in Fully Kiosk (PLUS license, with Advanced Web Settings → **Enable JavaScript Interface** on):
+
+```js
+fully.broadcastIntent('intent:#Intent;action=panel.LED_GREEN;end');
+```
+
+The ambient light sensor is also reachable two ways: `light_det` above is world-readable in sysfs, and the board registers a standard Android light sensor (type 5), which a Fully-hosted page can poll with `fully.getSensorValue(5)`.
+
+---
+
 ## 10. ⚠️ Security warnings — read this
 
 This device **cannot be patched. Ever.**
